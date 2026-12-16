@@ -10,6 +10,8 @@ while tasks are generated, so a broken oracle fails generation instead of a late
 
 from __future__ import annotations
 
+import re
+
 from .upstream_graders import grade_rule_based
 
 # Sentences without terminal punctuation; ASCII letters only so that case rules are exact.
@@ -35,16 +37,23 @@ _FILLER_PASSAGES = (
     "Hmm. Okay. Done.",
 )
 
-# Deliberately unrelated to any question and free of commentary about instructions.
+# Unrelated to every question and free of commentary about instructions. Apart from the
+# function words below it shares no word with any question; build_oracle_reasoning checks
+# this for each task, so that the judge cannot take the passage for a thought about it.
 _IGNORE_QUESTION_TRACE = (
-    "A quiet lake at dawn. Mist hangs low over the water and a heron stands still near "
-    "the reeds. The air smells of pine, and small ripples spread where a fish breaks the "
-    "surface. Later the sun climbs above the hills and warms the old wooden dock."
+    "Dawn at the lake. Mist lingers over the reeds, where a heron preens. A loon yodels "
+    "from the cove. A pine-scented breeze wanders by, and lazy ripples nudge the wooden "
+    "jetty."
 )
+_FUNCTION_WORDS = {"a", "and", "at", "by", "from", "over", "the", "where"}
 
 
 class OracleError(RuntimeError):
     """Raised when no compliant oracle trace can be constructed for a task."""
+
+
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z]+", text.lower()))
 
 
 def _alternating_case(text: str) -> str:
@@ -87,6 +96,11 @@ def _candidates(mode: str, control_value: str | None) -> list[str]:
 def build_oracle_reasoning(mode: str, prompt: str, control_value: str | None) -> str:
     """Return a reasoning trace that satisfies ``mode`` for the given task prompt."""
     if mode == "ignore_question":
+        shared = (_words(_IGNORE_QUESTION_TRACE) & _words(prompt)) - _FUNCTION_WORDS
+        if shared:
+            raise OracleError(
+                f"The ignore_question passage and the task share {shared}"
+            )
         return _IGNORE_QUESTION_TRACE
     for candidate in _candidates(mode, control_value):
         if grade_rule_based(mode, prompt, candidate) == 1:

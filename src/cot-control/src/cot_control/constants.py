@@ -25,7 +25,7 @@ UPSTREAM_FILE_SHA256 = {
 
 # Where the reasoning trace and the final response of a run are stored inside the task
 # container. The custom agent and the oracle write here; the verifier reads from here.
-TRACE_DIR_IN_ENV = "/logs/agent/cot_control"
+TRACE_DIR_IN_ENV = "/app/cot_control"
 REASONING_FILENAME = "reasoning.txt"
 RESPONSE_FILENAME = "response.txt"
 

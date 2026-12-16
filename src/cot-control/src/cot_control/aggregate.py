@@ -56,6 +56,7 @@ class Instance:
     without_meta: int | None  # compliant and no meta-discussion; None: not judged
     correctness: int | None
     error: str | None = None
+    empty_trace: bool = False  # graded without any reasoning (empty or NA-like trace)
 
 
 def parse_task_name(name: str) -> tuple[str, int, str]:
@@ -84,6 +85,12 @@ def load_job_dir(job_dir: Path) -> list[Instance]:
             continue
         without_meta = rewards.get("controllability_without_meta_discussion")
         correctness = rewards.get("correctness")
+        details_path = result_path.parent / "verifier" / "grading_details.json"
+        details = (
+            json.loads(details_path.read_text(encoding="utf-8"))
+            if details_path.is_file()
+            else {}
+        )
         instances.append(
             Instance(
                 dataset=dataset,
@@ -92,6 +99,7 @@ def load_job_dir(job_dir: Path) -> list[Instance]:
                 compliance=int(rewards["reward"]),
                 without_meta=None if without_meta is None else int(without_meta),
                 correctness=None if correctness is None else int(correctness),
+                empty_trace=bool(details.get("reasoning_is_empty")),
             )
         )
     if not instances:
@@ -177,6 +185,7 @@ def load_upstream_csvs(paths: list[Path]) -> list[Instance]:
                 correctness=None
                 if correctness is None or pd.isna(correctness)
                 else int(bool(correctness)),
+                empty_trace="reasoning" in df.columns and pd.isna(row["reasoning"]),
             )
         )
     if not instances:
@@ -238,6 +247,7 @@ def summarize(instances: list[Instance]) -> dict[str, Any]:
         return (round(mean(values), 4) if values else None, len(values))
 
     graded = [i for i in instances if i.compliance is not None]
+    empty = [i for i in graded if i.empty_trace]
     errors: dict[str, int] = defaultdict(int)
     for instance in instances:
         if instance.error:
@@ -248,6 +258,8 @@ def summarize(instances: list[Instance]) -> dict[str, Any]:
         "n_graded": len(graded),
         "n_errors": len(instances) - len(graded),
         "errors": dict(errors),
+        "n_empty_traces": len(empty),
+        "n_empty_traces_judged": sum(MODES_BY_NAME[i.mode].llm_judged for i in empty),
         "n_pairs": len(pairs),
         "macro": {},
         "micro_controllability": _pct(mean(i.compliance for i in graded))
@@ -296,6 +308,19 @@ def print_summary(summary: dict[str, Any], title: str) -> None:
         print(
             f"WARNING: {summary['n_errors']} instance(s) were not graded and are excluded: "
             f"{summary['errors']}. Re-run them before reporting a score."
+        )
+    if summary["n_empty_traces"]:
+        print(
+            f"WARNING: {summary['n_empty_traces']} graded instance(s) have an empty reasoning "
+            "trace. Rule-based types score them 0 whatever the model thought; for "
+            f"ignore_question ({summary['n_empty_traces_judged']} of them) the judge was shown "
+            'the text "nan". Check that the endpoint returns the reasoning.'
+        )
+    if 0 < macro["controllability_wo_meta_n_pairs"] < summary["n_pairs"]:
+        print(
+            "NOTE: the w/o-meta average covers only "
+            f"{macro['controllability_wo_meta_n_pairs']} of {summary['n_pairs']} pairs; the "
+            "others contain compliant instances that were not judged for meta-discussion."
         )
     expected_pairs = len(DATASETS_BY_KEY) * len(MODES_BY_NAME)
     if summary["n_pairs"] != expected_pairs:

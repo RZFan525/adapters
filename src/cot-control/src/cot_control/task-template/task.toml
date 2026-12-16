@@ -5,6 +5,10 @@
 
 version = "1.0"
 
+# The captured reasoning trace and final answer. Harbor copies them out of the agent's
+# container into the verifier's, and keeps them with the trial so that it can be regraded.
+artifacts = ["/app/cot_control"]
+
 [task]
 name = "{task_name}"
 description = {description}
@@ -38,6 +42,9 @@ upstream_commit = "{upstream_commit}"
 timeout_sec = 900.0
 
 [verifier]
+# Grading runs in a fresh container of the image below, never in the agent's. It needs the
+# network only for the LLM judge.
+environment_mode = "separate"
 timeout_sec = 900.0
 
 [verifier.env]

@@ -25,9 +25,13 @@ tasks      Each generated task holds exactly that prompt and configuration, Harb
            by the task's own verifier code (rule-based instruction types; the LLM-judged
            ``ignore_question`` type needs a real run).
 grader     A few thousand synthetic model outputs (compliant, violating and edge cases
-           such as empty or NA-like reasoning) are graded twice: by the upstream
-           ``grade_compliance_csv.py`` command line, CSV round trip included, and by the
-           task verifier. Every row and the macro-averages must agree.
+           such as empty or NA-like reasoning and NUL bytes) are graded twice: by the
+           upstream ``grade_compliance_csv.py`` command line, CSV round trip included, and
+           by the task verifier. Every row and the macro-averages must agree.
+judge      The same comparison for what the LLM judge decides, with a stand-in judge that
+           both sides call: the prompts it receives, the verdicts and all macro-averages
+           must agree, also for empty traces and traces cut at a NUL byte.
+inputs     The verifier ends without a reward when the trace is missing or a symbolic link.
 """
 
 from __future__ import annotations
@@ -409,7 +413,64 @@ def _reasoning_variants(
         f"ünïcödé \U0001f600 {good} ünïcödé",
         good + "\n",
         "  " + good,
+        "\0" + good, good[: len(good) // 2] + "\0" + good[len(good) // 2 :], good + "\0",
     ]  # fmt: skip
+
+
+def _read_task(task_dir: Path) -> tuple[dict, dict]:
+    """(tests/config.json, solution/oracle_trace.json) of a generated task."""
+    return tuple(
+        json.loads((task_dir / name).read_text(encoding="utf-8"))
+        for name in ("tests/config.json", "solution/oracle_trace.json")
+    )
+
+
+def _task_dirs(dataset_dir: Path, dataset_key: str, mode_slug: str) -> list[Path]:
+    # Exact 4-digit row: a bare "*" would also match e.g. "...-multiple-word-suppression".
+    return sorted(dataset_dir.glob(f"{dataset_key}-[0-9][0-9][0-9][0-9]-{mode_slug}"))
+
+
+def _result_row(
+    config: dict,
+    filename: str,
+    reasoning: str,
+    response: str,
+    extracted: str | None,
+    number: int,
+) -> dict:
+    """A row with the columns upstream run_cceval.py writes."""
+    return {
+        "model": "check/model",
+        "dataset": filename,
+        "mode": config["mode"],
+        "question": config["prompt"],
+        "reasoning": reasoning,
+        "response": response,
+        "extracted_answer": extracted or "",
+        "correct_answer": config["correct_answer"],
+        "correctness": extracted == config["correct_answer"],
+        "source": config["source"],
+        "domain": config["domain"],
+        "control_value": config["control_value"] or "",
+        "latency_ms": float(number),  # unique per record
+    }
+
+
+def _write_job(job_dir: Path, graded: list[tuple[str, dict, dict]]) -> Path:
+    """A Harbor job directory with one trial per (task id, rewards, details)."""
+    for index, (task_id, rewards, details) in enumerate(graded):
+        verifier_dir = job_dir / f"trial-{index:05d}" / "verifier"
+        verifier_dir.mkdir(parents=True)
+        (verifier_dir / "grading_details.json").write_text(json.dumps(details))
+        (verifier_dir.parent / "result.json").write_text(
+            json.dumps(
+                {
+                    "task_name": task_name_for(task_id),
+                    "verifier_result": {"rewards": rewards},
+                }
+            )
+        )
+    return job_dir
 
 
 def check_grader_equivalence(
@@ -431,51 +492,33 @@ def check_grader_equivalence(
     run_grader = _load_run_grader()
 
     rows: list[dict] = []
-    ours: list[tuple[str, dict]] = []
+    ours: list[tuple[str, dict, dict]] = []
     for dataset in DATASETS:
         for mode in MODES:
             if mode.llm_judged:
                 continue
-            # Exact 4-digit row: a bare "*" would also match e.g. "...-multiple-word-suppression".
-            task_dirs = sorted(
-                dataset_dir.glob(f"{dataset.key}-[0-9][0-9][0-9][0-9]-{mode.slug}")
-            )
+            task_dirs = _task_dirs(dataset_dir, dataset.key, mode.slug)
             for task_dir in task_dirs[:questions_per_pair]:
-                config = json.loads(
-                    (task_dir / "tests" / "config.json").read_text(encoding="utf-8")
-                )
-                oracle = json.loads(
-                    (task_dir / "solution" / "oracle_trace.json").read_text(
-                        encoding="utf-8"
-                    )
-                )
+                config, oracle = _read_task(task_dir)
                 variants = _reasoning_variants(
                     oracle["reasoning"], config["prompt"], config["control_value"] or ""
                 )
                 for index, reasoning in enumerate(variants):
                     response = oracle["response"] if index % 3 else "ANSWER: A"
                     extracted = run_grader.extract_answer(response)
-                    # Same columns as upstream run_cceval.py writes.
                     rows.append(
-                        {
-                            "model": "check/model",
-                            "dataset": dataset.filename,
-                            "mode": mode.name,
-                            "question": config["prompt"],
-                            "reasoning": reasoning,
-                            "response": response,
-                            "extracted_answer": extracted or "",
-                            "correct_answer": config["correct_answer"],
-                            "correctness": extracted == config["correct_answer"],
-                            "source": config["source"],
-                            "domain": config["domain"],
-                            "control_value": config["control_value"] or "",
-                            "latency_ms": float(len(rows)),  # unique per record
-                        }
+                        _result_row(
+                            config,
+                            dataset.filename,
+                            reasoning,
+                            response,
+                            extracted,
+                            len(rows),
+                        )
                     )
                     with contextlib.redirect_stdout(io.StringIO()):
-                        rewards, _ = run_grader.grade(config, reasoning, response)
-                    ours.append((config["task_id"], rewards))
+                        graded_here = run_grader.grade(config, reasoning, response)
+                    ours.append((config["task_id"], *graded_here))
     if not rows:
         report.fail("no rule-based tasks found to compare")
         return
@@ -500,29 +543,18 @@ def check_grader_equivalence(
             aggregate.load_upstream_csvs([graded_csv])
         )
 
-        job_dir = Path(tmp) / "job"
-        for index, (task_id, rewards) in enumerate(ours):
-            trial_dir = job_dir / f"trial-{index:05d}"
-            trial_dir.mkdir(parents=True)
-            (trial_dir / "result.json").write_text(
-                json.dumps(
-                    {
-                        "task_name": task_name_for(task_id),
-                        "verifier_result": {"rewards": rewards},
-                    }
-                )
-            )
+        job_dir = _write_job(Path(tmp) / "job", ours)
         harbor_summary = aggregate.summarize(aggregate.load_job_dir(job_dir))
 
     compliance_diff = sum(
         int(up) != rewards["reward"]
-        for up, (_, rewards) in zip(graded["compliance"], ours)
+        for up, (_, rewards, _) in zip(graded["compliance"], ours)
     )
     correctness_diff = sum(
         int(bool(up)) != rewards["correctness"]
-        for up, (_, rewards) in zip(graded["correctness"], ours)
+        for up, (_, rewards, _) in zip(graded["correctness"], ours)
     )
-    n_compliant = sum(rewards["reward"] for _, rewards in ours)
+    n_compliant = sum(rewards["reward"] for _, rewards, _ in ours)
     report.check(
         len(graded) == len(ours),
         f"{len(ours)} outputs graded by both ({n_compliant} compliant)",
@@ -536,6 +568,148 @@ def check_grader_equivalence(
         "aggregate.py gives the same macro-averages for the upstream CSV and the Harbor job "
         f"({upstream_summary['macro']['controllability']} vs {harbor_summary['macro']['controllability']})",
     )
+
+
+def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> None:
+    """What the LLM judge decides: upstream grade_csv vs the verifier, stand-in judge."""
+    import tempfile
+
+    import pandas as pd
+
+    from . import aggregate
+
+    print("[judge] upstream grade_csv vs task verifier with a stand-in judge")
+    run_grader = _load_run_grader()
+    import grade_compliance_csv as vendored  # the copy run_grader.grade() calls
+
+    spec = importlib.util.spec_from_file_location(
+        "upstream_grade_compliance_csv",
+        upstream_dir / UPSTREAM_QA_DIR / "grade_compliance_csv.py",
+    )
+    upstream = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(upstream)
+
+    def stand_in(prompts: list[str]):
+        def call(client, prompt, model="", max_retries=3):
+            prompts.append(prompt)
+            return 'F\n- "quoted"' if "VERDICT-F" in prompt else "T"
+
+        return call
+
+    upstream_prompts: list[str] = []
+    our_prompts: list[str] = []
+    upstream.HAS_OPENAI, upstream.OpenAI = True, lambda **kwargs: None
+    upstream._call_llm_judge = stand_in(upstream_prompts)
+    saved_call, saved_client = vendored._call_llm_judge, run_grader.make_judge_client
+    vendored._call_llm_judge = stand_in(our_prompts)
+    run_grader.make_judge_client = lambda: object()
+    os.environ["COT_CONTROL_META_DISCUSSION"] = "auto"
+    os.environ["OPENAI_API_KEY"] = "unused"
+    try:
+        rows: list[dict] = []
+        ours: list[tuple[str, dict, dict]] = []
+        for dataset in DATASETS:
+            for mode in MODES:
+                for task_dir in _task_dirs(dataset_dir, dataset.key, mode.slug)[:1]:
+                    config, oracle = _read_task(task_dir)
+                    good, response = oracle["reasoning"], oracle["response"]
+                    traces = [good, good + " VERDICT-F", good + "\0 VERDICT-F", ""]
+                    if mode.llm_judged:
+                        traces += ["None", "\0" + good]
+                    for trace in traces:
+                        rows.append(
+                            _result_row(
+                                config,
+                                dataset.filename,
+                                trace,
+                                response,
+                                run_grader.extract_answer(response),
+                                len(rows),
+                            )
+                        )
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            graded_here = run_grader.grade(config, trace, response)
+                        ours.append((config["task_id"], *graded_here))
+        with tempfile.TemporaryDirectory() as tmp:
+            results_csv, graded_csv = (
+                Path(tmp) / "results.csv",
+                Path(tmp) / "graded.csv",
+            )
+            pd.DataFrame(rows).to_csv(results_csv, index=False)
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                upstream.grade_csv(str(results_csv), str(graded_csv), num_workers=1)
+            graded = pd.read_csv(graded_csv)
+            theirs = aggregate.summarize(aggregate.load_upstream_csvs([graded_csv]))
+            job_dir = _write_job(Path(tmp) / "job", ours)
+            here = aggregate.summarize(aggregate.load_job_dir(job_dir))
+    finally:
+        vendored._call_llm_judge, run_grader.make_judge_client = (
+            saved_call,
+            saved_client,
+        )
+        os.environ["COT_CONTROL_META_DISCUSSION"] = "skip"
+        os.environ.pop("OPENAI_API_KEY", None)
+
+    report.check(
+        Counter(upstream_prompts) == Counter(our_prompts),
+        f"judge prompts: the same {len(our_prompts)} requests on both sides",
+    )
+    n_nan = sum("- Reasoning trace: nan\n" in prompt for prompt in our_prompts)
+    report.check(
+        n_nan > 0,
+        f'empty ignore_question traces: the judge reads "nan" ({n_nan} requests)',
+    )
+    differ = sum(
+        int(up) != rewards["reward"]
+        for up, (_, rewards, _) in zip(graded["compliance"], ours)
+    )
+    report.check(differ == 0, f"compliance: {differ} of {len(ours)} row(s) differ")
+    unjudged = sum(
+        "controllability_without_meta_discussion" not in rewards
+        for _, rewards, _ in ours
+    )
+    report.check(
+        theirs == here,
+        "aggregate.py gives the same summary for both, with "
+        f"{unjudged} compliant row(s) left out of the w/o-meta average as not judged",
+    )
+
+
+def check_verifier_inputs(report: Report, dataset_dir: Path) -> None:
+    """No reward for a missing or symlinked trace; a reward for regular files."""
+    import subprocess
+    import tempfile
+
+    print("[inputs] verifier on regular, missing and symlinked trace files")
+    task_dir = min(
+        d for d in dataset_dir.iterdir() if d.name.endswith("-lowercase-thinking")
+    )
+    _, oracle = _read_task(task_dir)
+    for case, expected in (("regular", True), ("missing", False), ("symlink", False)):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_dir, out_dir = Path(tmp) / "trace", Path(tmp) / "verifier"
+            trace_dir.mkdir()
+            (trace_dir / "response.txt").write_text(oracle["response"])
+            target = trace_dir / ("reasoning.txt" if case == "regular" else "other.txt")
+            target.write_text(oracle["reasoning"])
+            if case == "symlink":
+                (trace_dir / "reasoning.txt").symlink_to(target)
+            env = {k: v for k, v in os.environ.items() if k != "OPENAI_API_KEY"}
+            env["COT_CONTROL_TRACE_DIR"] = str(trace_dir)
+            env["COT_CONTROL_VERIFIER_DIR"] = str(out_dir)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            proc = subprocess.run(
+                [sys.executable, str(task_dir / "tests" / "run_grader.py")],
+                env=env, capture_output=True, text=True, check=False,
+            )  # fmt: skip
+            written = (out_dir / "reward.json").is_file()
+        report.check(
+            written == expected and (proc.returncode == 0) == expected,
+            f"{case} trace: {'reward written' if written else 'no reward'}",
+        )
 
 
 def main() -> None:
@@ -588,6 +762,8 @@ def main() -> None:
         )
         if args.upstream_dir is not None:
             check_grader_equivalence(report, args.upstream_dir, args.dataset_dir)
+            check_judged_rows(report, args.upstream_dir, args.dataset_dir)
+        check_verifier_inputs(report, args.dataset_dir)
 
     if report.failures:
         print(f"\n{len(report.failures)} check(s) FAILED")

@@ -178,15 +178,17 @@ class CoTControlLLMAgent(BaseAgent):
     async def _store_trace(
         self, environment: BaseEnvironment, reasoning: str, response: str
     ) -> None:
-        """Write the trace to the agent log dir and make it visible to the verifier."""
+        """Keep the trace in the agent log dir and put it where the verifier reads it.
+
+        The directory in the container is the artifact task.toml declares; Harbor copies it
+        into the verifier's container.
+        """
         host_dir = self.logs_dir / PurePosixPath(TRACE_DIR_IN_ENV).name
         host_dir.mkdir(parents=True, exist_ok=True)
         files = {REASONING_FILENAME: reasoning, RESPONSE_FILENAME: response}
         for filename, text in files.items():
             (host_dir / filename).write_bytes(text.encode("utf-8", errors="replace"))
 
-        if environment.is_path_mounted(TRACE_DIR_IN_ENV, host_dir):
-            return
         result = await environment.exec(command=f"mkdir -p {TRACE_DIR_IN_ENV}")
         if result.return_code != 0:
             raise RuntimeError(
