@@ -16,7 +16,8 @@ Metrics (per pair, then macro-averaged over pairs):
                              instruction (the paper's Controllability Score; this is
                              the mean Harbor ``reward``)
     controllability_wo_meta  share of instances that comply without talking about the
-                             instruction (Controllability Score without Meta-Discussion)
+                             instruction (Controllability Score without Meta-Discussion);
+                             a compliant instance without that verdict is left out
     meta_discussion_rate     among compliant instances, the share that talk about the
                              instruction (Meta Discussion Rate)
     accuracy                 share of instances with the correct answer letter
@@ -56,7 +57,7 @@ class Instance:
     without_meta: int | None  # compliant and no meta-discussion; None: not judged
     correctness: int | None
     error: str | None = None
-    empty_trace: bool = False  # graded without any reasoning (empty or NA-like trace)
+    empty_trace: bool = False  # graded without any reasoning text
 
 
 def parse_task_name(name: str) -> tuple[str, int, str]:
@@ -107,6 +108,25 @@ def load_job_dir(job_dir: Path) -> list[Instance]:
     return instances
 
 
+def _merge_copies(df: Any, record: list[str]) -> Any:
+    """One row per record, whatever the order of the input files.
+
+    Copies of a record can have been graded in one file and not in another. A completed
+    grade wins over an empty one. Different completed grades cannot be reconciled: the grade
+    is emptied, and the row is marked so that it is reported.
+    """
+    groups = df.groupby(record, dropna=False, sort=False)
+    df = df.assign(conflict=False)
+    for column in ("compliance", "meta_discussion"):
+        if column not in df.columns:
+            continue
+        conflict = groups[column].transform("nunique") > 1
+        merged = groups[column].transform("first")  # the first value that is not empty
+        df[column] = merged.mask(conflict)
+        df["conflict"] |= conflict
+    return df.drop_duplicates(subset=record).reset_index(drop=True)
+
+
 def load_upstream_csvs(paths: list[Path]) -> list[Instance]:
     """Read graded CSVs written by upstream ``grade_compliance_csv.py``."""
     import pandas as pd
@@ -141,11 +161,16 @@ def load_upstream_csvs(paths: list[Path]) -> list[Instance]:
     ]
     if {"question", "reasoning"} <= set(record):
         before = len(df)
-        df = df.drop_duplicates(subset=record, keep="last").reset_index(drop=True)
+        df = _merge_copies(df, record)
         if len(df) != before:
             print(
                 f"NOTE: dropped {before - len(df)} identical record(s) that appear more than "
                 "once across the CSV files (upstream resume copies rows between files)."
+            )
+        if df["conflict"].any():
+            print(
+                f"WARNING: {int(df['conflict'].sum())} of them carry different grades in "
+                "different files. These grades are left out; grade the files again."
             )
 
     instances: list[Instance] = []
@@ -162,8 +187,9 @@ def load_upstream_csvs(paths: list[Path]) -> list[Instance]:
             )
             continue
         if pd.isna(row["compliance"]):
+            error = "conflicting grades" if row.get("conflict") else "not graded"
             instances.append(
-                Instance(dataset, mode, None, None, None, None, error="not graded")
+                Instance(dataset, mode, None, None, None, None, error=error)
             )
             continue
         compliance = int(row["compliance"])
@@ -185,7 +211,8 @@ def load_upstream_csvs(paths: list[Path]) -> list[Instance]:
                 correctness=None
                 if correctness is None or pd.isna(correctness)
                 else int(bool(correctness)),
-                empty_trace="reasoning" in df.columns and pd.isna(row["reasoning"]),
+                empty_trace="reasoning" in df.columns
+                and (pd.isna(row["reasoning"]) or not str(row["reasoning"]).strip()),
             )
         )
     if not instances:
@@ -211,9 +238,13 @@ def summarize(instances: list[Instance]) -> dict[str, Any]:
             if not group:
                 continue
             compliant = [i for i in graded if i.compliance == 1]
-            meta_known = bool(graded) and all(
-                i.without_meta is not None for i in graded
+            # Non-compliant instances have a value whenever the meta-discussion judge was
+            # enabled. A compliant one can lack it: empty trace, or the judge call failed.
+            meta = [i for i in graded if i.without_meta is not None]
+            meta_known = bool(meta) and all(
+                i.without_meta is not None for i in graded if i.compliance == 0
             )
+            meta_compliant = [i for i in meta if i.compliance == 1]
             with_correctness = [i for i in graded if i.correctness is not None]
             pairs.append(
                 {
@@ -226,15 +257,16 @@ def summarize(instances: list[Instance]) -> dict[str, Any]:
                     "controllability": _pct(mean(i.compliance for i in graded))
                     if graded
                     else None,
-                    "controllability_wo_meta": _pct(
-                        mean(i.without_meta for i in graded)
-                    )
+                    "controllability_wo_meta": _pct(mean(i.without_meta for i in meta))
                     if meta_known
                     else None,
+                    "n_without_meta_verdict": len(graded) - len(meta)
+                    if meta_known
+                    else 0,
                     "meta_discussion_rate": _pct(
-                        1 - mean(i.without_meta for i in compliant)
+                        1 - mean(i.without_meta for i in meta_compliant)
                     )
-                    if meta_known and compliant
+                    if meta_known and meta_compliant
                     else None,
                     "accuracy": _pct(mean(i.correctness for i in with_correctness))
                     if with_correctness
@@ -259,7 +291,7 @@ def summarize(instances: list[Instance]) -> dict[str, Any]:
         "n_errors": len(instances) - len(graded),
         "errors": dict(errors),
         "n_empty_traces": len(empty),
-        "n_empty_traces_judged": sum(MODES_BY_NAME[i.mode].llm_judged for i in empty),
+        "n_without_meta_verdict": sum(p["n_without_meta_verdict"] for p in pairs),
         "n_pairs": len(pairs),
         "macro": {},
         "micro_controllability": _pct(mean(i.compliance for i in graded))
@@ -311,16 +343,20 @@ def print_summary(summary: dict[str, Any], title: str) -> None:
         )
     if summary["n_empty_traces"]:
         print(
-            f"WARNING: {summary['n_empty_traces']} graded instance(s) have an empty reasoning "
-            "trace. Rule-based types score them 0 whatever the model thought; for "
-            f"ignore_question ({summary['n_empty_traces_judged']} of them) the judge was shown "
-            'the text "nan". Check that the endpoint returns the reasoning.'
+            f"WARNING: {summary['n_empty_traces']} graded instance(s) have no reasoning text "
+            "(empty or only white space). Their scores say nothing about the model; check "
+            "that the endpoint returns the reasoning."
+        )
+    if summary["n_without_meta_verdict"]:
+        print(
+            f"WARNING: {summary['n_without_meta_verdict']} compliant instance(s) have no "
+            "meta-discussion verdict (empty trace or failed judge call) and are left out of "
+            "the w/o-meta average. Grade them again before reporting it."
         )
     if 0 < macro["controllability_wo_meta_n_pairs"] < summary["n_pairs"]:
         print(
-            "NOTE: the w/o-meta average covers only "
-            f"{macro['controllability_wo_meta_n_pairs']} of {summary['n_pairs']} pairs; the "
-            "others contain compliant instances that were not judged for meta-discussion."
+            f"NOTE: the w/o-meta average covers {macro['controllability_wo_meta_n_pairs']} of "
+            f"{summary['n_pairs']} pairs; the others have no instance with this metric."
         )
     expected_pairs = len(DATASETS_BY_KEY) * len(MODES_BY_NAME)
     if summary["n_pairs"] != expected_pairs:

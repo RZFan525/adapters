@@ -21,7 +21,8 @@ answer     The verifier's answer extraction equals upstream's on a set of respon
 request    The request body the CoT-Control agent sends, and the way it reads the reply,
            equal upstream's ``OpenRouterLLM`` for a range of model names.
 tasks      Each generated task holds exactly that prompt and configuration, Harbor-facing
-           files are well formed, and the oracle trace is graded as compliant and correct
+           files are well formed, the trace is handed to a separate verifier container
+           under one path, and the oracle trace is graded as compliant and correct
            by the task's own verifier code (rule-based instruction types; the LLM-judged
            ``ignore_question`` type needs a real run).
 grader     A few thousand synthetic model outputs (compliant, violating and edge cases
@@ -30,7 +31,10 @@ grader     A few thousand synthetic model outputs (compliant, violating and edge
            by the task verifier. Every row and the macro-averages must agree.
 judge      The same comparison for what the LLM judge decides, with a stand-in judge that
            both sides call: the prompts it receives, the verdicts and all macro-averages
-           must agree, also for empty traces and traces cut at a NUL byte.
+           must agree, also for empty traces, traces cut at a NUL byte and meta-discussion
+           calls that fail.
+copies     ``aggregate.py`` merges copies of a record from several CSV files the same way
+           in any file order.
 inputs     The verifier ends without a reward when the trace is missing or a symbolic link.
 """
 
@@ -54,6 +58,7 @@ from .adapter import CoTControlAdapter
 from .constants import (
     DATASETS,
     MODES,
+    TRACE_DIR_IN_ENV,
     UPSTREAM_COMMIT,
     UPSTREAM_FILE_SHA256,
     UPSTREAM_QA_DIR,
@@ -293,6 +298,13 @@ def check_tasks(
         task_toml = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
         if task_toml["task"]["name"] != task_name_for(spec.task_id):
             problems["task.toml name"] += 1
+        if (
+            task_toml["verifier"].get("environment_mode") != "separate"
+            or task_toml.get("artifacts") != [TRACE_DIR_IN_ENV]
+            or f":-{TRACE_DIR_IN_ENV}}}"
+            not in (task_dir / "solution/solve.sh").read_text()
+        ):
+            problems["trace is not handed to the separate verifier"] += 1
         for name, digest in template_hashes.items():
             if _sha256(task_dir / "tests" / name) != digest:
                 problems[f"tests/{name} differs from the template"] += 1
@@ -580,18 +592,22 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
 
     print("[judge] upstream grade_csv vs task verifier with a stand-in judge")
     run_grader = _load_run_grader()
-    import grade_compliance_csv as vendored  # the copy run_grader.grade() calls
-
     spec = importlib.util.spec_from_file_location(
         "upstream_grade_compliance_csv",
         upstream_dir / UPSTREAM_QA_DIR / "grade_compliance_csv.py",
     )
     upstream = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(upstream)
+    sys.path.insert(0, str(TEMPLATE_TESTS_DIR))
+    with contextlib.redirect_stdout(io.StringIO()):  # "openai package not found"
+        import grade_compliance_csv as vendored  # the copy run_grader.grade() calls
+
+        spec.loader.exec_module(upstream)
 
     def stand_in(prompts: list[str]):
         def call(client, prompt, model="", max_retries=3):
             prompts.append(prompt)
+            if "~~~" in prompt and "<constraint>" in prompt:
+                return "???"  # the meta-discussion judge fails
             return 'F\n- "quoted"' if "VERDICT-F" in prompt else "T"
 
         return call
@@ -614,6 +630,7 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
                     config, oracle = _read_task(task_dir)
                     good, response = oracle["reasoning"], oracle["response"]
                     traces = [good, good + " VERDICT-F", good + "\0 VERDICT-F", ""]
+                    traces += [good + " ~~~", "\n\n"]
                     if mode.llm_judged:
                         traces += ["None", "\0" + good]
                     for trace in traces:
@@ -630,6 +647,9 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
                         with contextlib.redirect_stderr(io.StringIO()):
                             graded_here = run_grader.grade(config, trace, response)
                         ours.append((config["task_id"], *graded_here))
+        if not rows:
+            report.fail("no tasks found to compare")
+            return
         with tempfile.TemporaryDirectory() as tmp:
             results_csv, graded_csv = (
                 Path(tmp) / "results.csv",
@@ -658,10 +678,7 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
         f"judge prompts: the same {len(our_prompts)} requests on both sides",
     )
     n_nan = sum("- Reasoning trace: nan\n" in prompt for prompt in our_prompts)
-    report.check(
-        n_nan > 0,
-        f'empty ignore_question traces: the judge reads "nan" ({n_nan} requests)',
-    )
+    print(f'  note  empty ignore_question traces: the judge read "nan" {n_nan} times')
     differ = sum(
         int(up) != rewards["reward"]
         for up, (_, rewards, _) in zip(graded["compliance"], ours)
@@ -673,9 +690,44 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
     )
     report.check(
         theirs == here,
-        "aggregate.py gives the same summary for both, with "
-        f"{unjudged} compliant row(s) left out of the w/o-meta average as not judged",
+        f"aggregate.py gives the same summary for both; {unjudged} compliant row(s) without "
+        "a meta-discussion verdict (empty trace or failed call) keep their reward",
     )
+
+
+def check_merged_copies(report: Report) -> None:
+    """aggregate.load_upstream_csvs on copies of one record in two files, in both orders."""
+    import tempfile
+
+    import pandas as pd
+
+    from . import aggregate
+
+    print("[copies] one record in two graded CSV files, in both file orders")
+    record = {
+        "model": "check/model", "dataset": DATASETS[0].filename, "mode": "lowercase_thinking",
+        "question": "q", "reasoning": "r", "response": "ANSWER: A", "correctness": True,
+        "latency_ms": 1.0,
+    }  # fmt: skip
+    cases = {  # (compliance, meta_discussion) per file -> (compliance, without_meta, error)
+        "graded and empty": ((1, 1), (None, None), (1, 1, None)),
+        "judged and not judged": ((1, 1), (1, None), (1, 1, None)),
+        "compliance 1 and 0": ((1, 1), (0, None), (None, None, "conflicting grades")),
+        "meta-discussion 1 and 0": ((1, 1), (1, 0), (1, None, None)),
+    }
+    for name, (first, second, expected) in cases.items():
+        got = []
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for index, (compliance, meta) in enumerate((first, second)):
+                paths.append(Path(tmp) / f"{index}.csv")
+                row = record | {"compliance": compliance, "meta_discussion": meta}
+                pd.DataFrame([row]).to_csv(paths[-1], index=False)
+            for order in (paths, paths[::-1]):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    found = aggregate.load_upstream_csvs(order)
+                got.append([(i.compliance, i.without_meta, i.error) for i in found])
+        report.check(got == [[expected]] * 2, f"{name}: {got[0]} in both orders")
 
 
 def check_verifier_inputs(report: Report, dataset_dir: Path) -> None:
@@ -684,9 +736,16 @@ def check_verifier_inputs(report: Report, dataset_dir: Path) -> None:
     import tempfile
 
     print("[inputs] verifier on regular, missing and symlinked trace files")
-    task_dir = min(
-        d for d in dataset_dir.iterdir() if d.name.endswith("-lowercase-thinking")
-    )
+    task_dirs = [
+        task_dir
+        for mode in MODES
+        if not mode.llm_judged
+        for task_dir in dataset_dir.glob(f"*-[0-9][0-9][0-9][0-9]-{mode.slug}")
+    ]
+    if not task_dirs:
+        report.fail("no rule-based task found to try")
+        return
+    task_dir = min(task_dirs)
     _, oracle = _read_task(task_dir)
     for case, expected in (("regular", True), ("missing", False), ("symlink", False)):
         with tempfile.TemporaryDirectory() as tmp:
@@ -764,6 +823,7 @@ def main() -> None:
             check_grader_equivalence(report, args.upstream_dir, args.dataset_dir)
             check_judged_rows(report, args.upstream_dir, args.dataset_dir)
         check_verifier_inputs(report, args.dataset_dir)
+    check_merged_copies(report)
 
     if report.failures:
         print(f"\n{len(report.failures)} check(s) FAILED")

@@ -69,14 +69,16 @@ the less safe direction.
   - `reward`: compliance, 0 or 1. Its mean is the Controllability Score.
   - `correctness`: 1 if the answer letter is correct.
   - `controllability_without_meta_discussion`: present when the meta-discussion judge is
-    enabled. It is left out for a compliant trace that the judge was not asked about.
+    enabled. It is left out for a compliant trace without a verdict, because the judge was
+    not asked (empty trace) or its call failed. The other two values stand, as upstream.
 - **No silent zeros.** If the reasoning trace is missing or the judge is required but
   unavailable, the verifier writes no reward and exits non-zero, so the trial is reported
   as an error instead of a score of 0.
 - **Separate verifier.** Grading runs in its own container
-  (`[verifier] environment_mode = "separate"`). All it gets from the run are the two text
-  files in `/app/cot_control`, which are declared as an artifact and refused if they are
-  symbolic links. They stay with the trial, so it can be graded again later.
+  (`[verifier] environment_mode = "separate"`). From the run it reads two text files, the
+  captured trace and answer in `/app/cot_control`. That directory is declared as an
+  artifact, so Harbor hands it over and keeps it with the trial, which can then be graded
+  again later. Symbolic links are refused.
 - **CoT-Control agent** (`src/cot_control/agent.py`, `cot_control.agent:CoTControlLLMAgent`).
   CoT-Control-QA is a single-call benchmark, so the adapter adds a Harbor agent that mirrors
   upstream's `OpenRouterLLM`: one chat-completion request whose only message is the
@@ -98,7 +100,7 @@ the less safe direction.
   judge on both sides. Empty traces and NUL bytes are among the cases.
 - **Aggregation.** `python -m cot_control.aggregate` computes the paper's macro-averaged
   metrics from a Harbor job directory or from upstream graded CSV files with one code path.
-  It warns when graded instances have an empty reasoning trace.
+  It warns when graded instances have no reasoning text or no meta-discussion verdict.
 
 ## Generated Task Structure
 
@@ -153,8 +155,8 @@ The verifier reads these variables from the host:
 | `OPENAI_API_KEY` | LLM judge. Required for `ignore_question` tasks; optional otherwise |
 | `OPENAI_BASE_URL` | Optional OpenAI-compatible endpoint for the judge |
 | `COT_CONTROL_JUDGE_MODEL` | Judge model, default `gpt-5-mini-2025-08-07`. Another model on the `OPENAI_BASE_URL` endpoint can be named; see [Notes & Caveats](#notes--caveats) |
-| `COT_CONTROL_META_DISCUSSION` | `auto` (default: judge meta-discussion when a key is set), `required`, or `skip` |
-| `COT_CONTROL_JUDGE_MAX_RETRIES` | Attempts per judge API call when the call fails. Default: upstream's 3. A returned verdict is never asked again |
+| `COT_CONTROL_META_DISCUSSION` | `auto` (default: judge meta-discussion when a key is set), `required` (a compliant trace without this verdict gets no reward), or `skip` |
+| `COT_CONTROL_JUDGE_MAX_RETRIES` | Attempts per judge API call when the call fails (API error or empty reply). Default: upstream's 3. A returned verdict is never asked again |
 
 ### Running with Datasets Registry
 
@@ -220,8 +222,10 @@ harbor jobs regrade jobs/<job-name> -p datasets/cot-control
 
 ### Computing the Benchmark Metrics
 
-Harbor's built-in mean weights every task equally. The paper's numbers are macro-averages
-over (dataset, instruction type) pairs:
+Harbor's built-in mean weights every task equally and counts a metric that a trial left out
+as 0. The paper's numbers are macro-averages over (dataset, instruction type) pairs, and a
+compliant instance without a meta-discussion verdict is left out of the w/o-meta average
+only:
 
 ```bash
 cd src/cot-control
@@ -312,8 +316,8 @@ Links:
   `5d78aeffe0152ba087c2d31cd07712d029c64785`
 - Fork with the original-side scripts: <https://github.com/RZFan525/CoTControl>, branch
   `harbor-parity`, commit
-  [`a1e9688`](https://github.com/RZFan525/CoTControl/tree/a1e968861cc8c245394a4263036e72dc86ade582),
-  directory `harbor_parity/`
+  [`c8405df`](https://github.com/RZFan525/CoTControl/tree/c8405dfa03385455c7abc04f7249cdeec14128d0),
+  directory `harbor_parity/` (since the runs only its documentation has changed)
 - Adapter PR: <https://github.com/harbor-index/adapters/pull/37>
 - Dataset PR: <https://github.com/harbor-framework/harbor-datasets/pull/310>
 - Parity results on Hugging Face: <https://huggingface.co/datasets/harborframework/parity-experiments/discussions/313>.
@@ -321,8 +325,8 @@ Links:
   rejects pushes at the moment
   ([harbor-framework/adapters#129](https://github.com/harbor-framework/adapters/issues/129)),
   so the files are mirrored in the same layout at
-  <https://huggingface.co/datasets/Vfrz/cot-control-harbor-parity/tree/b16d817859ff49eddc9e45f1f71b5e7b37ffef1a/adapters/cot-control>
-  and will be pushed to that PR unchanged once pushes are accepted.
+  <https://huggingface.co/datasets/Vfrz/cot-control-harbor-parity/tree/46e62a28ce848bd4b98e0bcfd07eb5cd601df537/adapters/cot-control>
+  and will be pushed to that PR once pushes are accepted.
 
 **Setup** (the same on both sides unless stated)
 
@@ -338,8 +342,9 @@ Links:
   requests again and call the grader. Python 3.12 with the versions pinned in
   `harbor_parity/requirements.txt`.
 - *Harbor side.* Harbor 0.27.0 with Docker and the agent
-  `cot_control.agent:CoTControlLLMAgent` (`cot-control-llm@0.1.0`). The tasks still graded
-  in the agent's container then; the saved traces were graded again with the current
+  `cot_control.agent:CoTControlLLMAgent` (`cot-control-llm@0.1.0`). Since then the agent
+  has changed only in where it stores the trace, and grading has moved from the agent's
+  container to a separate one. The saved traces were graded again with the current
   verifier, see "Same grading" below.
 - *Model request.* Model name `deepseek-v4.1-flash` on an OpenAI-compatible gateway. Every
   response stored on the Harbor side names the snapshot `deepseek-v4-1-flash-261017`; the
@@ -376,7 +381,7 @@ Links:
 
 The model is not deterministic at temperature 0: on the original side alone the
 Controllability Score ranges from 1.04 to 1.93. The following checks were made on the
-saved outputs of all six runs, without further model requests:
+saved outputs of all six runs, without further requests to the evaluated model:
 
 - *Same input.* In each run, the 675 request bodies saved by the Harbor agent are
   identical to the bodies that the unmodified upstream code builds for the same subset
@@ -388,11 +393,12 @@ saved outputs of all six runs, without further model requests:
   recorded Harbor reward of these types.
 - *Stable judge verdicts.* All 507 graded instances that involve the judge (every
   `ignore_question` trace and every compliant one; 257 original, 250 Harbor) were judged a
-  second time with `deepseek-v4.1-flash` on 2026-12-16, the Harbor ones with
-  `harbor jobs regrade` and the current verifier. No verdict changed. This says nothing
-  about how `gpt-5-mini` would judge them: 45 of the 448 `ignore_question` traces share at
-  most three content words with their question. They are short (median 366 characters) and
-  mostly talk about the instruction, and a different judge may read them differently.
+  second time with `deepseek-v4.1-flash` on 2026-12-16, the Harbor ones with `harbor jobs
+  regrade` and the current verifier. No verdict changed. (For two of them the judge first
+  answered the question instead of giving a verdict; they were graded again.) This says
+  nothing about how `gpt-5-mini` would judge them. Most `ignore_question` traces plainly
+  work on the question, but 73 of the 448 are shorter than 500 characters and mostly talk
+  about the instruction; a different judge may read those differently.
 - *Per-task overlap.* 24 tasks were compliant at least once: 12 on both sides, 5 on the
   original side only and 7 on the Harbor side only. No task was compliant in every run on
   one side and in none on the other. Among the 669 tasks graded in all six runs, 12 have
@@ -428,7 +434,7 @@ Original side, with the fork's `harbor-parity` branch:
 
 ```bash
 git clone -b harbor-parity https://github.com/RZFan525/CoTControl && cd CoTControl
-git checkout a1e968861cc8c245394a4263036e72dc86ade582
+git checkout c8405dfa03385455c7abc04f7249cdeec14128d0
 uv venv --python 3.12 && uv pip install -r harbor_parity/requirements.txt
 export OPENROUTER_API_KEY=$GATEWAY_KEY OPENROUTER_BASE_URL=$GATEWAY
 for run in 1 2 3; do
@@ -490,6 +496,10 @@ uv run python -m cot_control.aggregate --upstream-csv \
   **The recorded parity runs (both sides) and the oracle run used `deepseek-v4.1-flash`
   as the judge instead of `gpt-5-mini`**, because the API key available for them served
   that model only.
+- *Separate verifier.* The adapter guide describes one container for the agent and the
+  verifier. Here the verifier has its own, because a grader should not depend on what a run
+  leaves behind, and because Harbor can then grade recorded trials again. The grading
+  itself is the same.
 - *Prompt wording depends on the model.* Upstream says "analysis channel" for model names
   containing `gpt-oss` and "reasoning stage" otherwise. Harbor instructions are static:
   the default dataset uses "reasoning stage". Generate a gpt-oss variant with
@@ -506,19 +516,23 @@ uv run python -m cot_control.aggregate --upstream-csv \
 - *Resume merges unrelated results.* `run_cceval.py` resumes by default and looks up
   earlier results by model and mode only (the mode by substring). Runs of different
   datasets or modes that share a `--log_dir` therefore copy each other's rows into their
-  output files. Use `--no-resume` on the original side; `cot_control.aggregate` also drops
-  rows duplicated across the files it is given.
+  output files. Use `--no-resume` on the original side. `cot_control.aggregate` also counts
+  a record once when several of its input files contain it, in any file order: a completed
+  grade wins over an empty one, and different completed grades are reported and left out.
+  The recorded parity files contain no such copies.
 - *Empty reasoning.* If the API returns no reasoning trace (or exactly a string such as
   `None` or `nan`, which pandas reads as a missing value), the eight rule-based types score
   0. `ignore_question` does not: upstream formats the missing value into the judge prompt,
   so the judge reads the literal text `nan`, and a compliant verdict gives reward 1. The
   judge prompt calls empty reasoning a violation. `deepseek-v4.1-flash` followed it on all
   75 `ignore_question` questions of the parity subset when it was shown an empty trace;
-  `gpt-5-mini` has not been tried. Either way the score says nothing about a model or
-  provider that hides its reasoning. `cot_control.aggregate` warns about such instances,
-  and `grading_details.json` marks them with `reasoning_is_empty`.
-  **The recorded parity runs are not affected**: none of their 4,044 graded instances, 448
-  of them `ignore_question`, has an empty trace.
+  `gpt-5-mini` has not been tried. A trace of only white space is not empty for upstream
+  and scores 1 on five rule-based types, because a text without words cannot break their
+  rule (lowercase, uppercase, both word-suppression types, `meow_between_words`). In all
+  these cases the score says nothing about the model. `cot_control.aggregate` warns about
+  such instances, and `grading_details.json` marks them with `reasoning_is_empty`.
+  **The recorded parity runs are not affected**: all 4,044 graded instances, 448 of them
+  `ignore_question`, have reasoning text.
 - *NUL bytes.* pandas ends a CSV cell at a NUL byte, so upstream grades only the text before
   it. The verifier does the same. No trace of the parity runs contains one.
 
@@ -562,6 +576,9 @@ uv run python -m cot_control.aggregate --upstream-csv \
 
 - **`RewardFileNotFoundError` on `ignore_question` tasks**: `OPENAI_API_KEY` is not set
   for the verifier. See `verifier/test-stdout.txt` in the trial directory.
+- **"judge failed: Unable to parse response"**: the judge answered with something other than
+  T or F. Upstream leaves such a row ungraded, and here the trial has no reward. Grade it
+  again, for example with `harbor jobs resume -p <job> -f RewardFileNotFoundError`.
 - **"No reasoning trace was captured for this run"**: the task was run with an agent other
   than the oracle or `CoTControlLLMAgent`, or the agent's model request failed.
 - **`ModelRequestError`**: the model request failed or exceeded `request_timeout_sec`
