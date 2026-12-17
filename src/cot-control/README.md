@@ -338,7 +338,7 @@ Links:
   rejects pushes at the moment
   ([harbor-framework/adapters#129](https://github.com/harbor-framework/adapters/issues/129)),
   so the files are mirrored in the same layout at
-  <https://huggingface.co/datasets/Vfrz/cot-control-harbor-parity/tree/46e62a28ce848bd4b98e0bcfd07eb5cd601df537/adapters/cot-control>
+  <https://huggingface.co/datasets/Vfrz/cot-control-harbor-parity/tree/c517fce3b527a602a117d5ee1b93418217b9da5f/adapters/cot-control>
   and will be pushed to that PR once pushes are accepted.
 
 **Setup** (the same on both sides unless stated)
@@ -565,15 +565,15 @@ uv run python -m cot_control.aggregate --upstream-csv \
 - *Macro vs. micro.* Use `cot_control.aggregate` for numbers comparable to the paper.
 - *Oracle.* The oracle demonstrates that a compliant trace exists and that the verifier
   accepts it; it is not a model-produced solution. It was run on all 10,836 tasks with
-  Harbor 0.27.0 (finished 2026-11-26): reward 1 on every task. After grading had moved to a
-  separate container and the `ignore_question` passage had been replaced, all 1,214
-  `ignore_question` tasks were run again with Harbor 0.28.0 (2026-12-16): reward 1 on every
-  task, judged by `deepseek-v4.1-flash` with three compliant verdicts per task as upstream
-  requires. The oracle traces of the 9,622 rule-based tasks did not change, and
-  `check_fidelity` grades every one of them 1 with the current verifier code.
+  Harbor 0.28.0 (finished 2026-12-17): reward 1 on every task. The 1,214 `ignore_question`
+  tasks were judged by `deepseek-v4.1-flash`, with three compliant verdicts per task as
+  upstream requires. The rule-based job was paused for one night and continued with
+  `harbor jobs resume`. The first version of the tasks, which graded in the agent's
+  container, had also passed on all 10,836 tasks (Harbor 0.27.0, finished 2026-11-26). The
+  logs of both runs are in the `oracle/` folder of the parity upload.
 - *Runtime.* Tasks are light, but each trial starts two containers, one for the agent and
-  one for the verifier. On a 10-core laptop 15 to 25 oracle trials finished per minute at 12
-  to 24 concurrent trials, so the full set needs 7 to 12 hours. A parity run of 675 tasks
+  one for the verifier. The full oracle run took about 10 hours on a 10-core laptop with 24
+  concurrent trials, at 15 to 25 trials per minute. A parity run of 675 tasks
   took between 50 minutes and 2 hours at 16 concurrent trials, depending on the model
   endpoint (with one container per trial at the time). All tasks share one Dockerfile, so
   the image is built once and cached.
