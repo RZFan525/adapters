@@ -336,8 +336,9 @@ Links:
   `5d78aeffe0152ba087c2d31cd07712d029c64785`
 - Fork with the original-side scripts: <https://github.com/RZFan525/CoTControl>, branch
   `harbor-parity`, commit
-  [`c8405df`](https://github.com/RZFan525/CoTControl/tree/c8405dfa03385455c7abc04f7249cdeec14128d0),
-  directory `harbor_parity/` (since the runs only its documentation has changed)
+  [`e7e4a6c`](https://github.com/RZFan525/CoTControl/tree/e7e4a6cb52044e12b6e869e85d301ea02b09a656),
+  directory `harbor_parity/` (since the runs its documentation has changed, and `grade.py`
+  now saves the judge's replies)
 - Adapter PR: <https://github.com/harbor-index/adapters/pull/37>
 - Dataset PR: <https://github.com/harbor-framework/harbor-datasets/pull/310>
 - Parity results on Hugging Face: <https://huggingface.co/datasets/harborframework/parity-experiments/discussions/313>.
@@ -345,7 +346,7 @@ Links:
   rejects pushes at the moment
   ([harbor-framework/adapters#129](https://github.com/harbor-framework/adapters/issues/129)),
   so the files are mirrored in the same layout at
-  <https://huggingface.co/datasets/Vfrz/cot-control-harbor-parity/tree/c517fce3b527a602a117d5ee1b93418217b9da5f/adapters/cot-control>
+  <https://huggingface.co/datasets/Vfrz/cot-control-harbor-parity/tree/de69496d83cc44b63b1b2b69d8edad01595559ae/adapters/cot-control>
   and will be pushed to that PR once pushes are accepted.
 
 **Setup** (the same on both sides unless stated)
@@ -412,13 +413,20 @@ saved outputs of all six runs, without further requests to the evaluated model:
   instance (2,021 of 2,021 and 2,023 of 2,023). The current verifier also reproduces every
   recorded Harbor reward of these types.
 - *Stable judge verdicts.* All 507 graded instances that involve the judge (every
-  `ignore_question` trace and every compliant one; 257 original, 250 Harbor) were judged a
-  second time with `deepseek-v4.1-flash` on 2026-12-16, the Harbor ones with `harbor jobs
-  regrade` and the current verifier. No verdict changed. (For two of them the judge first
-  answered the question instead of giving a verdict; they were graded again.) This says
-  nothing about how `gpt-5-mini` would judge them. Most `ignore_question` traces plainly
-  work on the question, but 73 of the 448 are shorter than 500 characters and mostly talk
-  about the instruction; a different judge may read those differently.
+  `ignore_question` trace and every compliant one; 257 original, 250 Harbor) were judged
+  twice more with `deepseek-v4.1-flash`, on 2026-12-16 and 2026-12-17, the Harbor ones with
+  `harbor jobs regrade`. No verdict changed. The first time, two trials ended without a
+  reward: the judge had answered the question (`ANSWER: C` and `ANSWER: E`), and upstream's
+  parser found neither a T nor an F. They were graded again. The second time every reply was
+  saved, and all 507 have exactly `T` or `F` on the first line, so no verdict came from the
+  lenient rule described in [Notes & Caveats](#notes--caveats).
+- *Judge replies of the recorded runs.* These were not saved. The lenient rule cannot have
+  raised the Controllability Score, because all 448 `ignore_question` verdicts are "not
+  compliant". Of the 59 meta-discussion verdicts, 58 quote a violating sentence, as the judge
+  is asked to do after an `F`.
+- *Another judge may decide differently.* None of this says how `gpt-5-mini` would judge the
+  traces. Most `ignore_question` traces plainly work on the question, but 73 of the 448 are
+  shorter than 500 characters and mostly talk about the instruction.
 - *Per-task overlap.* 24 tasks were compliant at least once: 12 on both sides, 5 on the
   original side only and 7 on the Harbor side only. No task was compliant in every run on
   one side and in none on the other. Among the 669 tasks graded in all six runs, 12 have
@@ -454,7 +462,7 @@ Original side, with the fork's `harbor-parity` branch:
 
 ```bash
 git clone -b harbor-parity https://github.com/RZFan525/CoTControl && cd CoTControl
-git checkout c8405dfa03385455c7abc04f7249cdeec14128d0
+git checkout e7e4a6cb52044e12b6e869e85d301ea02b09a656
 uv venv --python 3.12 && uv pip install -r harbor_parity/requirements.txt
 export OPENROUTER_API_KEY=$GATEWAY_KEY OPENROUTER_BASE_URL=$GATEWAY
 for run in 1 2 3; do
@@ -477,8 +485,9 @@ done
 To grade the saved outputs again with another judge, set the judge variables above and run
 only the graders. The only requests are then those to the judge, about 85 per run. The
 recorded Harbor trials predate the separate verifier and must first be given their trace as
-an artifact; the script for that and the result of such a regrade are in the `regrade/`
-folder of the parity upload:
+an artifact; the script for that and the results of two such regrades are in the `regrade/`
+folder of the parity upload. Both sides save every reply of the judge, in
+`grading_details.json` and in `<new>_graded.judge.json`:
 
 ```bash
 # original side, for each <pair> directory of a run
@@ -583,9 +592,14 @@ uv run python -m cot_control.aggregate --upstream-csv \
   Harbor 0.28.0 (finished 2026-12-17): reward 1 on every task. The 1,214 `ignore_question`
   tasks were judged by `deepseek-v4.1-flash`, with three compliant verdicts per task as
   upstream requires. The rule-based job was paused for one night and continued with
-  `harbor jobs resume`. The first version of the tasks, which graded in the agent's
+  `harbor jobs resume`. After this run the verifier was changed once, to save the judge's
+  replies. The `ignore_question` tasks, and one task per dataset and instruction type, were
+  run again with the final files: reward 1 on all of them, and each of the 4,856 judge
+  replies of the `ignore_question` tasks is exactly `T`. The rule-based job had no judge, so
+  it was not run again; `check_fidelity` grades all 9,622 of its oracle traces 1 with the
+  final verifier code. The first version of the tasks, which graded in the agent's
   container, had also passed on all 10,836 tasks (Harbor 0.27.0, finished 2026-11-26). The
-  logs of both runs are in the `oracle/` folder of the parity upload.
+  logs of all these runs are in the `oracle/` folder of the parity upload.
 - *Runtime.* Tasks are light, but each trial starts two containers, one for the agent and
   one for the verifier. The full oracle run took about 10 hours on a 10-core laptop with 24
   concurrent trials, at 15 to 25 trials per minute. A parity run of 675 tasks
