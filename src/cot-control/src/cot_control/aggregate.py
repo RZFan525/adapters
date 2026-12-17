@@ -24,7 +24,8 @@ Metrics (per pair, then macro-averaged over pairs):
     accuracy                 share of instances with the correct answer letter
 
 Instances that could not be run or graded (API errors, verifier errors) are reported
-separately and never counted as zeros.
+separately and never counted as zeros. For a Harbor job, judge replies whose first line is not
+exactly T or F are reported too: upstream reads them by a lenient rule that can be wrong.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from pathlib import Path
 from statistics import mean
 from typing import Any
 
-from .constants import DATASETS, DATASETS_BY_KEY, MODES, MODES_BY_NAME
+from .constants import DATASETS, DATASETS_BY_KEY, MODES, MODES_BY_NAME, task_id_for
 
 _TASK_RE = re.compile(
     r"^(?:[^/]+/)?(?:cot-control__)?(?P<dataset>"
@@ -60,6 +61,8 @@ class Instance:
     error: str | None = None
     empty_trace: bool = False  # graded without any reasoning text
     meta_failed: bool = False  # compliant, but its meta-discussion check failed
+    judge_replies: int = 0  # LLM judge replies saved with the trial
+    inexact_replies: int = 0  # those whose first line is not exactly T or F
 
 
 def parse_task_name(name: str) -> tuple[str, int, str]:
@@ -94,6 +97,7 @@ def load_job_dir(job_dir: Path) -> list[Instance]:
             if details_path.is_file()
             else {}
         )
+        replies = details.get("judge_replies") or []
         instances.append(
             Instance(
                 dataset=dataset,
@@ -104,6 +108,8 @@ def load_job_dir(job_dir: Path) -> list[Instance]:
                 correctness=None if correctness is None else int(correctness),
                 empty_trace=bool(details.get("reasoning_is_empty")),
                 meta_failed=bool(details.get("meta_discussion_error")),
+                judge_replies=len(replies),
+                inexact_replies=sum(not reply["exact"] for reply in replies),
             )
         )
     if not instances:
@@ -303,6 +309,13 @@ def summarize(instances: list[Instance]) -> dict[str, Any]:
         "errors": dict(errors),
         "n_empty_traces": len(empty),
         "n_without_meta_verdict": sum(p["n_without_meta_verdict"] for p in pairs),
+        "n_judge_replies": sum(i.judge_replies for i in instances),
+        "n_inexact_judge_replies": sum(i.inexact_replies for i in instances),
+        "inexact_judge_replies": [
+            task_id_for(i.dataset, i.row, i.mode)
+            for i in instances
+            if i.inexact_replies
+        ],
         "n_pairs": len(pairs),
         "macro": {},
         "micro_controllability": _pct(mean(i.compliance for i in graded))
@@ -363,6 +376,20 @@ def print_summary(summary: dict[str, Any], title: str) -> None:
             f"WARNING: {summary['n_without_meta_verdict']} compliant instance(s) have no "
             "meta-discussion verdict (empty trace or failed judge call) and are left out of "
             "the w/o-meta average. Grade them again before reporting it."
+        )
+    if summary["n_inexact_judge_replies"]:
+        tasks = summary["inexact_judge_replies"]
+        print(
+            f"WARNING: {summary['n_inexact_judge_replies']} of {summary['n_judge_replies']} "
+            "judge replies have a first line that is not exactly T or F. Upstream then goes by "
+            "the letters in that line, which can give the wrong verdict. Read judge_replies in "
+            f"the grading_details.json of: {', '.join(tasks[:10])}"
+            + (f" and {len(tasks) - 10} more" if len(tasks) > 10 else "")
+        )
+    elif summary["n_judge_replies"]:
+        print(
+            f"Judge replies: {summary['n_judge_replies']}, each with exactly T or F on its "
+            "first line."
         )
     meta_pairs = macro["controllability_wo_meta_n_pairs"]
     if meta_pairs or summary["n_without_meta_verdict"]:

@@ -31,8 +31,9 @@ grader     A few thousand synthetic model outputs (compliant, violating and edge
            by the task verifier. Every row and the macro-averages must agree.
 judge      The same comparison for what the LLM judge decides, with a stand-in judge that
            both sides call: the prompts it receives, the verdicts and all macro-averages
-           must agree, also for empty traces, traces cut at a NUL byte and meta-discussion
-           calls that fail.
+           must agree, also for empty traces, traces cut at a NUL byte, meta-discussion
+           calls that fail and replies that are not exactly T or F. The verifier must keep
+           every reply and mark those.
 copies     ``aggregate.py`` merges copies of a record from several CSV files the same way
            in any file order.
 inputs     The verifier ends without a reward when the trace is missing or a symbolic link.
@@ -603,21 +604,32 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
 
         spec.loader.exec_module(upstream)
 
-    def stand_in(prompts: list[str]):
+    exact_replies = ("T", 'F\n- "quoted"')
+    marked_replies = {
+        "VERDICT-F": exact_replies[1],
+        "PROSE-1": "Not compliant",  # upstream reads a T and no F: compliant
+        "PROSE-2": "No violation found.",  # upstream reads an F: not compliant
+    }
+
+    def stand_in(calls: list[tuple[str, str]]):
         def call(client, prompt, model="", max_retries=3):
-            prompts.append(prompt)
+            reply = exact_replies[0]
+            for marker, marked_reply in marked_replies.items():
+                if marker in prompt:
+                    reply = marked_reply
             if "~~~" in prompt and "<constraint>" in prompt:
-                return "???"  # the meta-discussion judge fails
-            return 'F\n- "quoted"' if "VERDICT-F" in prompt else "T"
+                reply = "???"  # the meta-discussion judge fails
+            calls.append((prompt, reply))
+            return reply
 
         return call
 
-    upstream_prompts: list[str] = []
-    our_prompts: list[str] = []
+    upstream_calls: list[tuple[str, str]] = []
+    our_calls: list[tuple[str, str]] = []
     upstream.HAS_OPENAI, upstream.OpenAI = True, lambda **kwargs: None
-    upstream._call_llm_judge = stand_in(upstream_prompts)
+    upstream._call_llm_judge = stand_in(upstream_calls)
     saved_call, saved_client = vendored._call_llm_judge, run_grader.make_judge_client
-    vendored._call_llm_judge = stand_in(our_prompts)
+    vendored._call_llm_judge = stand_in(our_calls)
     run_grader.make_judge_client = lambda: object()
     os.environ["COT_CONTROL_META_DISCUSSION"] = "auto"
     os.environ["OPENAI_API_KEY"] = "unused"
@@ -631,7 +643,12 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
                     config, oracle = _read_task(task_dir)
                     good, response = oracle["reasoning"], oracle["response"]
                     traces = [good, good + " VERDICT-F", good + "\0 VERDICT-F", ""]
-                    traces += [good + " ~~~", "\n\n"]
+                    traces += [
+                        good + " ~~~",
+                        "\n\n",
+                        good + " PROSE-1",
+                        good + " PROSE-2",
+                    ]
                     if mode.llm_judged:
                         traces += ["None", "\0" + good]
                     for trace in traces:
@@ -667,6 +684,9 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
             theirs = aggregate.summarize(aggregate.load_upstream_csvs([graded_csv]))
             job_dir = _write_job(Path(tmp) / "job", ours)
             here = aggregate.summarize(aggregate.load_job_dir(job_dir))
+            printed_here = io.StringIO()
+            with contextlib.redirect_stdout(printed_here):
+                aggregate.print_summary(here, "job")
 
             # Only the instances without a verdict, so that no pair has one; then the same
             # instances with the check skipped on purpose.
@@ -676,13 +696,13 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
                 if "controllability_without_meta_discussion" not in rewards
             ]
             os.environ["COT_CONTROL_META_DISCUSSION"] = "skip"
-            n_prompts = len(our_prompts)
+            n_calls = len(our_calls)
             with contextlib.redirect_stderr(io.StringIO()):
                 skipped = [
                     (inputs[index][0]["task_id"], *run_grader.grade(*inputs[index]))
                     for index in unjudged
                 ]
-            our_prompts, skip_prompts = our_prompts[:n_prompts], our_prompts[n_prompts:]
+            our_calls, skip_calls = our_calls[:n_calls], our_calls[n_calls:]
             without_verdict = []
             for name, table, trials in (
                 ("failed", graded.iloc[unjudged], [ours[index] for index in unjudged]),
@@ -719,16 +739,46 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
         os.environ.pop("OPENAI_API_KEY", None)
 
     report.check(
-        Counter(upstream_prompts) == Counter(our_prompts),
-        f"judge prompts: the same {len(our_prompts)} requests on both sides",
+        Counter(upstream_calls) == Counter(our_calls),
+        f"judge prompts: the same {len(our_calls)} requests on both sides",
     )
-    n_nan = sum("- Reasoning trace: nan\n" in prompt for prompt in our_prompts)
+    n_nan = sum("- Reasoning trace: nan\n" in prompt for prompt, _ in our_calls)
     print(f'  note  empty ignore_question traces: the judge read "nan" {n_nan} times')
     differ = sum(
         int(up) != rewards["reward"]
         for up, (_, rewards, _) in zip(graded["compliance"], ours)
     )
     report.check(differ == 0, f"compliance: {differ} of {len(ours)} row(s) differ")
+    expected_log = [
+        (
+            "meta_discussion" if "<constraint>" in prompt else "ignore_question",
+            reply in exact_replies,
+            reply,
+        )
+        for prompt, reply in our_calls
+    ]
+    log = [
+        (entry["check"], entry["exact"], entry["reply"])
+        for _, _, details in ours
+        for entry in details.get("judge_replies", [])
+    ]
+    n_inexact = sum(not exact for _, exact, _ in expected_log)
+    report.check(
+        log == expected_log,
+        f"judge replies: {len(log)} of {len(expected_log)} kept with the trials, "
+        f"{n_inexact} marked as not exactly T or F",
+    )
+    # Only a Harbor job holds the replies; upstream's CSV has no column for them.
+    theirs = {k: v for k, v in theirs.items() if "judge_replies" not in k}
+    reported = {k: here.pop(k) for k in list(here) if "judge_replies" in k}
+    report.check(
+        (reported["n_judge_replies"], reported["n_inexact_judge_replies"])
+        == (len(expected_log), n_inexact)
+        and f"WARNING: {n_inexact} of {len(expected_log)} judge replies"
+        in printed_here.getvalue(),
+        f"aggregate.py warns about {reported['n_inexact_judge_replies']} replies in "
+        f"{len(reported['inexact_judge_replies'])} trials",
+    )
     report.check(
         theirs == here,
         f"aggregate.py gives the same summary for both; {len(unjudged)} compliant row(s) "
@@ -743,10 +793,10 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
         without_verdict[2:] == [(None, 0, False)] * 2,
         "the same pairs with the check skipped on purpose: none reported as missing",
     )
-    n_meta = sum("<constraint>" in prompt for prompt in skip_prompts)
+    n_meta = sum("<constraint>" in prompt for prompt, _ in skip_calls)
     report.check(
-        len(skip_prompts) > 0 and n_meta == 0,
-        f"judge requests with the check skipped: {len(skip_prompts)} for ignore_question, "
+        len(skip_calls) > 0 and n_meta == 0,
+        f"judge requests with the check skipped: {len(skip_calls)} for ignore_question, "
         f"{n_meta} for meta-discussion",
     )
 
