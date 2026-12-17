@@ -155,7 +155,7 @@ The verifier reads these variables from the host:
 | `OPENAI_API_KEY` | LLM judge. Required for `ignore_question` tasks; optional otherwise |
 | `OPENAI_BASE_URL` | Optional OpenAI-compatible endpoint for the judge |
 | `COT_CONTROL_JUDGE_MODEL` | Judge model, default `gpt-5-mini-2025-08-07`. Another model on the `OPENAI_BASE_URL` endpoint can be named; see [Notes & Caveats](#notes--caveats) |
-| `COT_CONTROL_META_DISCUSSION` | `auto` (default: judge meta-discussion when a key is set), `required` (a compliant trace without this verdict gets no reward), or `skip` |
+| `COT_CONTROL_META_DISCUSSION` | `auto` (default: judge meta-discussion when a key is set), `required` (a compliant trace without this verdict gets no reward), or `skip`. None of them turns off the `ignore_question` judge |
 | `COT_CONTROL_JUDGE_MAX_RETRIES` | Attempts per judge API call when the call fails (API error or empty reply). Default: upstream's 3. A returned verdict is never asked again |
 
 ### Running with Datasets Registry
@@ -214,11 +214,20 @@ harbor trial start -p datasets/cot-control/gpqa-0007-word-suppression
 ### Grading Recorded Runs Again
 
 `harbor jobs regrade` runs only the verifier on the traces a job has saved, for example to
-use another judge. No model request is made:
+use another judge:
 
 ```bash
 harbor jobs regrade jobs/<job-name> -p datasets/cot-control
 ```
+
+The agent does not run again, so the evaluated model gets no request. **The judge does, and
+its requests can incur charges.** With `OPENAI_API_KEY` set, the verifier sends
+
+- one request for an `ignore_question` trace, or three if the first verdict is compliant, and
+- one request for every compliant trace of any type, to check it for meta-discussion.
+
+`COT_CONTROL_META_DISCUSSION=skip` saves the second kind only. Without a key no request is
+sent, and the `ignore_question` trials end with a verifier error.
 
 ### Computing the Benchmark Metrics
 
@@ -231,6 +240,10 @@ only:
 cd src/cot-control
 uv run python -m cot_control.aggregate --job-dir ../../jobs/<job-name>
 ```
+
+The report counts compliant instances whose meta-discussion check failed and warns about
+them, also when no verdict is left in a pair. A check that was skipped on purpose is noted as
+such.
 
 ## Usage: Create Task Directories
 
@@ -455,9 +468,10 @@ done
 ```
 
 To grade the saved outputs again with another judge, set the judge variables above and run
-only the graders. The recorded Harbor trials predate the separate verifier and must first be
-given their trace as an artifact; the script for that and the result of such a regrade are
-in the `regrade/` folder of the parity upload:
+only the graders. The only requests are then those to the judge, about 85 per run. The
+recorded Harbor trials predate the separate verifier and must first be given their trace as
+an artifact; the script for that and the result of such a regrade are in the `regrade/`
+folder of the parity upload:
 
 ```bash
 # original side, for each <pair> directory of a run

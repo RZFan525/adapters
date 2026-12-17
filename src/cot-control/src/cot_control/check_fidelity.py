@@ -624,6 +624,7 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
     try:
         rows: list[dict] = []
         ours: list[tuple[str, dict, dict]] = []
+        inputs: list[tuple[dict, str, str]] = []
         for dataset in DATASETS:
             for mode in MODES:
                 for task_dir in _task_dirs(dataset_dir, dataset.key, mode.slug)[:1]:
@@ -647,6 +648,7 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
                         with contextlib.redirect_stderr(io.StringIO()):
                             graded_here = run_grader.grade(config, trace, response)
                         ours.append((config["task_id"], *graded_here))
+                        inputs.append((config, trace, response))
         if not rows:
             report.fail("no tasks found to compare")
             return
@@ -665,6 +667,49 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
             theirs = aggregate.summarize(aggregate.load_upstream_csvs([graded_csv]))
             job_dir = _write_job(Path(tmp) / "job", ours)
             here = aggregate.summarize(aggregate.load_job_dir(job_dir))
+
+            # Only the instances without a verdict, so that no pair has one; then the same
+            # instances with the check skipped on purpose.
+            unjudged = [
+                index
+                for index, (_, rewards, _) in enumerate(ours)
+                if "controllability_without_meta_discussion" not in rewards
+            ]
+            os.environ["COT_CONTROL_META_DISCUSSION"] = "skip"
+            n_prompts = len(our_prompts)
+            with contextlib.redirect_stderr(io.StringIO()):
+                skipped = [
+                    (inputs[index][0]["task_id"], *run_grader.grade(*inputs[index]))
+                    for index in unjudged
+                ]
+            our_prompts, skip_prompts = our_prompts[:n_prompts], our_prompts[n_prompts:]
+            without_verdict = []
+            for name, table, trials in (
+                ("failed", graded.iloc[unjudged], [ours[index] for index in unjudged]),
+                (
+                    "skipped",
+                    graded.iloc[unjudged].drop(columns="meta_discussion"),
+                    skipped,
+                ),
+            ):
+                table.to_csv(Path(tmp) / f"{name}.csv", index=False)
+                _write_job(Path(tmp) / name, trials)
+                for instances in (
+                    aggregate.load_upstream_csvs([Path(tmp) / f"{name}.csv"]),
+                    aggregate.load_job_dir(Path(tmp) / name),
+                ):
+                    summary = aggregate.summarize(instances)
+                    printed = io.StringIO()
+                    with contextlib.redirect_stdout(printed):
+                        aggregate.print_summary(summary, name)
+                    without_verdict.append(
+                        (
+                            summary["macro"]["controllability_wo_meta"],
+                            summary["n_without_meta_verdict"],
+                            "no meta-discussion verdict"
+                            in " ".join(printed.getvalue().split()),
+                        )
+                    )
     finally:
         vendored._call_llm_judge, run_grader.make_judge_client = (
             saved_call,
@@ -684,14 +729,25 @@ def check_judged_rows(report: Report, upstream_dir: Path, dataset_dir: Path) -> 
         for up, (_, rewards, _) in zip(graded["compliance"], ours)
     )
     report.check(differ == 0, f"compliance: {differ} of {len(ours)} row(s) differ")
-    unjudged = sum(
-        "controllability_without_meta_discussion" not in rewards
-        for _, rewards, _ in ours
-    )
     report.check(
         theirs == here,
-        f"aggregate.py gives the same summary for both; {unjudged} compliant row(s) without "
-        "a meta-discussion verdict (empty trace or failed call) keep their reward",
+        f"aggregate.py gives the same summary for both; {len(unjudged)} compliant row(s) "
+        "without a meta-discussion verdict (empty trace or failed call) keep their reward",
+    )
+    report.check(
+        without_verdict[:2] == [(None, len(unjudged), True)] * 2,
+        f"pairs in which every meta-discussion check failed: {without_verdict[0][1]} and "
+        f"{without_verdict[1][1]} of {len(unjudged)} missing verdicts reported",
+    )
+    report.check(
+        without_verdict[2:] == [(None, 0, False)] * 2,
+        "the same pairs with the check skipped on purpose: none reported as missing",
+    )
+    n_meta = sum("<constraint>" in prompt for prompt in skip_prompts)
+    report.check(
+        len(skip_prompts) > 0 and n_meta == 0,
+        f"judge requests with the check skipped: {len(skip_prompts)} for ignore_question, "
+        f"{n_meta} for meta-discussion",
     )
 
 

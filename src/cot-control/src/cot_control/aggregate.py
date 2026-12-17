@@ -17,7 +17,8 @@ Metrics (per pair, then macro-averaged over pairs):
                              the mean Harbor ``reward``)
     controllability_wo_meta  share of instances that comply without talking about the
                              instruction (Controllability Score without Meta-Discussion);
-                             a compliant instance without that verdict is left out
+                             a compliant instance without that verdict is left out, and
+                             reported unless the check was skipped on purpose
     meta_discussion_rate     among compliant instances, the share that talk about the
                              instruction (Meta Discussion Rate)
     accuracy                 share of instances with the correct answer letter
@@ -58,6 +59,7 @@ class Instance:
     correctness: int | None
     error: str | None = None
     empty_trace: bool = False  # graded without any reasoning text
+    meta_failed: bool = False  # compliant, but its meta-discussion check failed
 
 
 def parse_task_name(name: str) -> tuple[str, int, str]:
@@ -101,6 +103,7 @@ def load_job_dir(job_dir: Path) -> list[Instance]:
                 without_meta=None if without_meta is None else int(without_meta),
                 correctness=None if correctness is None else int(correctness),
                 empty_trace=bool(details.get("reasoning_is_empty")),
+                meta_failed=bool(details.get("meta_discussion_error")),
             )
         )
     if not instances:
@@ -174,6 +177,8 @@ def load_upstream_csvs(paths: list[Path]) -> list[Instance]:
             )
 
     instances: list[Instance] = []
+    # Upstream adds this column only when it runs the meta-discussion judge, and leaves the
+    # cell of a compliant row empty when the judge fails or the trace is empty.
     has_meta = "meta_discussion" in df.columns
     for _, row in df.iterrows():
         dataset = _FILENAME_TO_DATASET.get(str(row["dataset"]))
@@ -213,6 +218,7 @@ def load_upstream_csvs(paths: list[Path]) -> list[Instance]:
                 else int(bool(correctness)),
                 empty_trace="reasoning" in df.columns
                 and (pd.isna(row["reasoning"]) or not str(row["reasoning"]).strip()),
+                meta_failed=has_meta and compliance == 1 and without_meta is None,
             )
         )
     if not instances:
@@ -244,6 +250,13 @@ def summarize(instances: list[Instance]) -> dict[str, Any]:
             meta_known = bool(meta) and all(
                 i.without_meta is not None for i in graded if i.compliance == 0
             )
+            # Without any verdict in the pair, only the loader's mark tells a failed check
+            # from one that was skipped on purpose.
+            meta_missing = [
+                i
+                for i in compliant
+                if i.without_meta is None and (i.meta_failed or meta_known)
+            ]
             meta_compliant = [i for i in meta if i.compliance == 1]
             with_correctness = [i for i in graded if i.correctness is not None]
             pairs.append(
@@ -260,9 +273,7 @@ def summarize(instances: list[Instance]) -> dict[str, Any]:
                     "controllability_wo_meta": _pct(mean(i.without_meta for i in meta))
                     if meta_known
                     else None,
-                    "n_without_meta_verdict": len(graded) - len(meta)
-                    if meta_known
-                    else 0,
+                    "n_without_meta_verdict": len(meta_missing),
                     "meta_discussion_rate": _pct(
                         1 - mean(i.without_meta for i in meta_compliant)
                     )
@@ -353,10 +364,17 @@ def print_summary(summary: dict[str, Any], title: str) -> None:
             "meta-discussion verdict (empty trace or failed judge call) and are left out of "
             "the w/o-meta average. Grade them again before reporting it."
         )
-    if 0 < macro["controllability_wo_meta_n_pairs"] < summary["n_pairs"]:
+    meta_pairs = macro["controllability_wo_meta_n_pairs"]
+    if meta_pairs or summary["n_without_meta_verdict"]:
+        if meta_pairs < summary["n_pairs"]:
+            print(
+                f"NOTE: the w/o-meta average covers {meta_pairs} of {summary['n_pairs']} "
+                "pairs; the others have no instance with this metric."
+            )
+    elif summary["n_graded"]:
         print(
-            f"NOTE: the w/o-meta average covers {macro['controllability_wo_meta_n_pairs']} of "
-            f"{summary['n_pairs']} pairs; the others have no instance with this metric."
+            "NOTE: meta-discussion was not judged in these results, so the w/o-meta average "
+            "and the meta-discussion rate are n/a."
         )
     expected_pairs = len(DATASETS_BY_KEY) * len(MODES_BY_NAME)
     if summary["n_pairs"] != expected_pairs:
