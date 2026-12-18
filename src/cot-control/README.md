@@ -338,7 +338,7 @@ Links:
   `5d78aeffe0152ba087c2d31cd07712d029c64785`
 - Fork with the original-side scripts: <https://github.com/RZFan525/CoTControl>, branch
   `harbor-parity`, commit
-  [`e7e4a6c`](https://github.com/RZFan525/CoTControl/tree/e7e4a6cb52044e12b6e869e85d301ea02b09a656),
+  [`8987eeb`](https://github.com/RZFan525/CoTControl/tree/8987eeb062c9c5898583d381655f05f5104b1aa9),
   directory `harbor_parity/` (since the runs its documentation has changed, and `grade.py`
   now saves the judge's replies)
 - Adapter PR: <https://github.com/harbor-index/adapters/pull/37>
@@ -472,7 +472,7 @@ Original side, with the fork's `harbor-parity` branch:
 
 ```bash
 git clone -b harbor-parity https://github.com/RZFan525/CoTControl && cd CoTControl
-git checkout e7e4a6cb52044e12b6e869e85d301ea02b09a656
+git checkout 8987eeb062c9c5898583d381655f05f5104b1aa9
 uv venv --python 3.12 && uv pip install -r harbor_parity/requirements.txt
 export OPENROUTER_API_KEY=$GATEWAY_KEY OPENROUTER_BASE_URL=$GATEWAY
 for run in 1 2 3; do

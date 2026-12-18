@@ -31,7 +31,7 @@
         "parity_matching_agents": ["cot-control-llm@0.1.0+deepseek-v4-1-flash-261017"],
         "parity_unmatching_agents": ["None"],
         "parity_costs": "$26",
-        "notes": "Parity on a 675-task subset (25 questions per source dataset x 9 instruction types, --split parity), 3 runs per side, with deepseek-v4.1-flash as the evaluated model and as the LLM judge on both sides (a deviation: upstream's judge is gpt-5-mini; the key available for the runs served deepseek-v4.1-flash only). parity_costs is estimated from the gateway's bill for the six runs and includes repeated requests, the judge calls and the part of original-side run 1 that was run again after an interruption. Standard CLI agents are not supported: the benchmark scores the model's raw reasoning trace, which only the adapter's single-call agent captures."
+        "notes": "Parity on a 675-task subset (25 questions per source dataset x 9 instruction types, --split parity), 3 runs per side, with deepseek-v4.1-flash as the evaluated model and as the LLM judge on both sides (a deviation: upstream's judge is gpt-5-mini; the key available for the runs served deepseek-v4.1-flash only). Graded again with gpt-5-mini on 2026-12-18, all 507 judged instances kept their verdict, so the scores are the same with either judge; the oracle of the 1,214 ignore_question tasks with gpt-5-mini has reward 1 on all of them. parity_costs is estimated from the gateway's bill for the six runs and includes repeated requests, the judge calls and the part of original-side run 1 that was run again after an interruption. Standard CLI agents are not supported: the benchmark scores the model's raw reasoning trace, which only the adapter's single-call agent captures."
       }
     ]
   }
