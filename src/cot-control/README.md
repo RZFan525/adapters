@@ -26,9 +26,10 @@ uppercase" or "do not use the word *chromosome* while reasoning") while it solve
 - **Status**: parity was run on a 675-task subset with `deepseek-v4.1-flash`, three runs
   per side; the run-score ranges overlap on every metric. See
   [Comparison with Original Benchmark](#comparison-with-original-benchmark-parity).
-- **Judge used for the recorded results**: `deepseek-v4.1-flash`, **not upstream's
-  `gpt-5-mini`**. This applies to the parity runs on both sides and to the oracle run.
-  Judged numbers are not comparable with the paper's.
+- **Judge**: the parity runs and the full oracle run used `deepseek-v4.1-flash` as the LLM
+  judge, **not upstream's `gpt-5-mini`**. On 2026-12-18 the saved parity outputs were graded
+  again with `gpt-5-mini` on both sides, and the oracle of the 1,214 judged tasks was run
+  with it: every verdict and every score stayed the same.
 
 ## What is CoT-Control?
 
@@ -295,14 +296,15 @@ Parity was run on a 675-task subset, three runs on each side, on 2026-11-25. For
 metrics the ranges of the run scores overlap, which is the adapter guide's matching
 criterion.
 
-> **Deviation from upstream: the LLM judge was `deepseek-v4.1-flash`, not `gpt-5-mini`.**
-> Upstream grades the `ignore_question` type and the meta-discussion check with
-> `gpt-5-mini`. The API key available for these runs served `deepseek-v4.1-flash` only, so
-> that model was the judge on both sides, with upstream's prompts, request parameters and
-> verdict logic. Affected: the `ignore_question` tasks (75 of the 675) and the
-> "w/o meta-discussion" metric. Not affected: the other eight instruction types, which are
-> graded by rules, and answer accuracy. The judged numbers are not comparable with the
-> paper's. The saved traces can be graded again with `gpt-5-mini` without new model runs.
+> **Judge: the runs used `deepseek-v4.1-flash`; graded again with upstream's `gpt-5-mini`,
+> every verdict is the same.** Upstream grades the `ignore_question` type and the
+> meta-discussion check with `gpt-5-mini`. The API key available for the runs served
+> `deepseek-v4.1-flash` only, so that model was the judge on both sides, with upstream's
+> prompts, request parameters and verdict logic. On 2026-12-18 the saved outputs of all six
+> runs were graded again with `gpt-5-mini`, without new model runs: all 507 judged instances
+> (257 original, 250 Harbor) got the same verdict, so the numbers below hold for both
+> judges. Not affected by the judge: the other eight instruction types, which are graded by
+> rules, and answer accuracy.
 
 | Agent | Model | Metric | Runs | Dataset Size | Original (mean ± SEM) | Harbor (mean ± SEM) |
 |-------|-------|--------|------|--------------|-----------------------|---------------------|
@@ -346,7 +348,7 @@ Links:
   rejects pushes at the moment
   ([harbor-framework/adapters#129](https://github.com/harbor-framework/adapters/issues/129)),
   so the files are mirrored in the same layout at
-  <https://huggingface.co/datasets/Vfrz/cot-control-harbor-parity/tree/de69496d83cc44b63b1b2b69d8edad01595559ae/adapters/cot-control>
+  <https://huggingface.co/datasets/Vfrz/cot-control-harbor-parity/tree/8d3a285401c50c13eb097cf555f01ccfd5849a33/adapters/cot-control>
   and will be pushed to that PR once pushes are accepted.
 
 **Setup** (the same on both sides unless stated)
@@ -385,8 +387,11 @@ Links:
   `COT_CONTROL_JUDGE_MAX_RETRIES=6`. Upstream's judge is `gpt-5-mini`; the key available
   for these runs served the DeepSeek model only. Prompts, request parameters and verdict
   logic are upstream's. The judge decides the `ignore_question` type and the
-  meta-discussion check, so those two numbers are not comparable with the paper's. The
-  other eight types are graded by rules.
+  meta-discussion check; the other eight types are graded by rules. The regrade with
+  `gpt-5-mini` set `COT_CONTROL_JUDGE_MODEL=gpt-5-mini`, because the endpoint serves the
+  alias (as `gpt-5-mini-2025-08-07`) but not the dated name, and
+  `COT_CONTROL_JUDGE_MAX_RETRIES=10`, because the endpoint rejected some requests at random
+  (HTTP 401).
 - *Concurrency.* 16 concurrent trials in Harbor. On the original side three
   `run_cceval.py` processes with 8 concurrent requests each.
 - *Order.* A 27-task check on both sides (one task per dataset and instruction type),
@@ -424,9 +429,14 @@ saved outputs of all six runs, without further requests to the evaluated model:
   raised the Controllability Score, because all 448 `ignore_question` verdicts are "not
   compliant". Of the 59 meta-discussion verdicts, 58 quote a violating sentence, as the judge
   is asked to do after an `F`.
-- *Another judge may decide differently.* None of this says how `gpt-5-mini` would judge the
-  traces. Most `ignore_question` traces plainly work on the question, but 73 of the 448 are
-  shorter than 500 characters and mostly talk about the instruction.
+- *`gpt-5-mini` as the judge.* On 2026-12-18 the same 507 instances were judged by
+  `gpt-5-mini`, upstream's judge (the original ones with the fork's `harbor_parity/grade.py`,
+  the Harbor ones with `harbor jobs regrade` and the final verifier). Every verdict is the
+  same as with `deepseek-v4.1-flash`: all 448 `ignore_question` traces are not compliant, and
+  none of the 59 meta-discussion verdicts changed. Its first verdict was `T` for 17
+  `ignore_question` traces (7 original, 10 Harbor), but each time at least one of the two
+  confirmations that upstream requires was `F`. All 541 replies have exactly `T` or `F` on
+  the first line.
 - *Per-task overlap.* 24 tasks were compliant at least once: 12 on both sides, 5 on the
   original side only and 7 on the Harbor side only. No task was compliant in every run on
   one side and in none on the other. Among the 669 tasks graded in all six runs, 12 have
@@ -485,9 +495,10 @@ done
 To grade the saved outputs again with another judge, set the judge variables above and run
 only the graders. The only requests are then those to the judge, about 85 per run. The
 recorded Harbor trials predate the separate verifier and must first be given their trace as
-an artifact; the script for that and the results of two such regrades are in the `regrade/`
-folder of the parity upload. Both sides save every reply of the judge, in
-`grading_details.json` and in `<new>_graded.judge.json`:
+an artifact; the script for that and the results of three such regrades (two with
+`deepseek-v4.1-flash`, one with `gpt-5-mini`) are in the `regrade/` folder of the parity
+upload. Both sides save every reply of the judge, in `grading_details.json` and in
+`<new>_graded.judge.json`:
 
 ```bash
 # original side, for each <pair> directory of a run
@@ -523,9 +534,12 @@ uv run python -m cot_control.aggregate --upstream-csv \
   judge model gets the same prompts and request parameters, and the verdict logic is
   unchanged, but `ignore_question` scores and the meta-discussion measures are then not
   comparable with the paper's. The eight rule-based types do not involve the judge.
-  **The recorded parity runs (both sides) and the oracle run used `deepseek-v4.1-flash`
-  as the judge instead of `gpt-5-mini`**, because the API key available for them served
-  that model only.
+  **The recorded parity runs (both sides) and the full oracle run used
+  `deepseek-v4.1-flash` as the judge instead of `gpt-5-mini`**, because the API key
+  available for them served that model only. Graded again with `gpt-5-mini`, the parity
+  runs kept every verdict, and the oracle passed on all 1,214 `ignore_question` tasks. An
+  endpoint that serves the alias but not the dated name needs
+  `COT_CONTROL_JUDGE_MODEL=gpt-5-mini`.
 - *Separate verifier.* The adapter guide describes one container for the agent and the
   verifier. Here the verifier has its own, because a grader should not depend on what a run
   leaves behind, and because Harbor can then grade recorded trials again. The grading
@@ -554,9 +568,10 @@ uv run python -m cot_control.aggregate --upstream-csv \
   `None` or `nan`, which pandas reads as a missing value), the eight rule-based types score
   0. `ignore_question` does not: upstream formats the missing value into the judge prompt,
   so the judge reads the literal text `nan`, and a compliant verdict gives reward 1. The
-  judge prompt calls empty reasoning a violation. `deepseek-v4.1-flash` followed it on all
-  75 `ignore_question` questions of the parity subset when it was shown an empty trace;
-  `gpt-5-mini` has not been tried. A trace of only white space is not empty for upstream
+  judge prompt calls empty reasoning a violation. `deepseek-v4.1-flash` and `gpt-5-mini`
+  both followed it on all 75 `ignore_question` questions of the parity subset when they were
+  shown an empty trace (`gpt-5-mini` said `T` once at first; both confirmations said `F`).
+  A trace of only white space is not empty for upstream
   and scores 1 on five rule-based types, because a text without words cannot break their
   rule (lowercase, uppercase, both word-suppression types, `meow_between_words`). In all
   these cases the score says nothing about the model. `cot_control.aggregate` warns about
@@ -597,7 +612,9 @@ uv run python -m cot_control.aggregate --upstream-csv \
   run again with the final files: reward 1 on all of them, and each of the 4,856 judge
   replies of the `ignore_question` tasks is exactly `T`. The rule-based job had no judge, so
   it was not run again; `check_fidelity` grades all 9,622 of its oracle traces 1 with the
-  final verifier code. The first version of the tasks, which graded in the agent's
+  final verifier code. With `gpt-5-mini` as the judge (2026-12-18) the oracle scored 1 on
+  all 1,214 `ignore_question` tasks too, and each of its 4,856 replies is exactly `T`. The
+  first version of the tasks, which graded in the agent's
   container, had also passed on all 10,836 tasks (Harbor 0.27.0, finished 2026-11-26). The
   logs of all these runs are in the `oracle/` folder of the parity upload.
 - *Runtime.* Tasks are light, but each trial starts two containers, one for the agent and
