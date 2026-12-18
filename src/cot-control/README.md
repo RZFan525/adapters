@@ -348,7 +348,7 @@ Links:
   rejects pushes at the moment
   ([harbor-framework/adapters#129](https://github.com/harbor-framework/adapters/issues/129)),
   so the files are mirrored in the same layout at
-  <https://huggingface.co/datasets/Vfrz/cot-control-harbor-parity/tree/8d3a285401c50c13eb097cf555f01ccfd5849a33/adapters/cot-control>
+  <https://huggingface.co/datasets/Vfrz/cot-control-harbor-parity/tree/ae4cf6fd9f9b9a322282ed6a289e12d80a876371/adapters/cot-control>
   and will be pushed to that PR once pushes are accepted.
 
 **Setup** (the same on both sides unless stated)
@@ -391,7 +391,9 @@ Links:
   `gpt-5-mini` set `COT_CONTROL_JUDGE_MODEL=gpt-5-mini`, because the endpoint serves the
   alias (as `gpt-5-mini-2025-08-07`) but not the dated name, and
   `COT_CONTROL_JUDGE_MAX_RETRIES=10`, because the endpoint rejected some requests at random
-  (HTTP 401).
+  (HTTP 401). The run files save the requested model name, not the one in the response; a later
+  probe with upstream's judge code saved the response's `model` field, `gpt-5-mini-2025-08-07`
+  in all 10 responses (`regrade/gpt-5-mini/served_model_probe.json` in the parity upload).
 - *Concurrency.* 16 concurrent trials in Harbor. On the original side three
   `run_cceval.py` processes with 8 concurrent requests each.
 - *Order.* A 27-task check on both sides (one task per dataset and instruction type),
